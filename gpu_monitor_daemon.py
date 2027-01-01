@@ -7,7 +7,11 @@ Telegram alerts and optionally auto-stop long-running GPU instances.
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+
+import leases
+from providers import PROVIDER_MAP
 import logging
 
 from config import settings
@@ -15,6 +19,16 @@ from monitor import run_monitor_once, send_monitor_boot_message
 from scheduler import schedule_fleet_monitoring
 
 logger = logging.getLogger(__name__)
+
+
+async def cleanup_loop() -> None:
+    while True:
+        try:
+            await leases.sweep(PROVIDER_MAP)
+            leases.record_heartbeat()
+        except Exception:
+            logger.exception("Could not sweep deployment leases")
+        await asyncio.sleep(60)
 
 
 async def main() -> None:
@@ -49,8 +63,12 @@ async def main() -> None:
         settings.monitor_stale_after_minutes,
         settings.monitor_unhealthy_auto_stop_minutes,
     )
-    await asyncio.Event().wait()
+    await cleanup_loop()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cleanup-only", action="store_true",
+                        help="Retry expired local leases every minute without notifications")
+    args = parser.parse_args()
+    asyncio.run(cleanup_loop() if args.cleanup_only else main())

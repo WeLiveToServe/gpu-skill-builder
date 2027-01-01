@@ -213,6 +213,31 @@ Settings precedence is:
 
 Use provider-scoped variable names in this repo. Do not overload `OPENAI_API_KEY` for OpenRouter.
 
+## Expiry and recovery
+
+For cleanup after a CLI or agent exits, supervise this process on the
+provisioning host with the same OS account, home and provider credentials.
+
+```bash
+python gpu_monitor_daemon.py --cleanup-only
+```
+
+It checks every minute, including at startup. The regular monitor also runs
+this sweep. Neither mode adopts unrelated account inventory. The private
+`~/.gpu-skill-builder/leases.sqlite3` database records resource identities,
+original deadlines and release times. Reuse does not extend a lease.
+Managed Modal deployments get unique remote names and use immutable app IDs.
+The Hugging Face endpoint creation timestamp must still match before cleanup.
+DigitalOcean records its droplet ID before waiting for boot and attempts
+immediate cleanup on failure. A failed stop becomes eligible again after
+two minutes.
+
+TTL is a cleanup target, not a billing cap. Keep the worker and database
+available. Check provider inventory after an ambiguous create or missing
+receipt, including a crash before the allocation ID was saved. Review
+cleanup errors manually. Existing resources without a receipt require
+manual management.
+
 ## Recommended Always-On Monitor
 
 For durable alerting, run the monitor on an always-on host:

@@ -107,6 +107,7 @@ class ModalProvider(GpuProvider):
             gpu=request.hardware_slug,
             model=request.model_repo_id,
             app_name=request.instance_name,
+            lease_hours=request.max_deployment_hours,
         )
         return apply_runtime_selection(_to_instance_info(info, request.model_repo_id), selection)
 

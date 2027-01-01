@@ -11,6 +11,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
+import leases
 from config import settings
 from do_bootstrap import _load_state as _load_do_state
 from do_bootstrap import _save_state as _save_do_state
@@ -59,12 +60,12 @@ def _instance_key(provider: Provider, instance: InstanceInfo) -> str:
 
 
 async def _destroy_instance(provider: Provider, instance_id: str) -> tuple[bool, str]:
-    provider_cls = PROVIDER_MAP.get(provider)
-    if not provider_cls:
-        return False, f"provider {provider.value} not registered"
     try:
-        ok = await provider_cls().destroy_instance(instance_id)
-        return bool(ok), "ok" if ok else "provider returned false"
+        lease = leases.owned(provider, instance_id)
+        if lease is None:
+            return False, "skipped, no local ownership receipt"
+        ok = await leases.release(lease, PROVIDER_MAP)
+        return ok, "ok" if ok else "cleanup pending"
     except Exception as exc:
         return False, str(exc)
 

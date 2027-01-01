@@ -6,14 +6,16 @@ Jobs:
   - TTL:      auto-destroy an instance after max_deployment_hours
   - Uptime:   log instance status on a fixed interval
   - Watchdog: destroy instances stuck in pending/initializing beyond a timeout
-  - Reconcile: on startup, re-register TTL for any live instances (guards against
-               process restarts that would orphan running instances)
+  - Reconcile: sweep due local creation receipts without adopting inventory
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+
+import leases
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
@@ -27,25 +29,20 @@ _scheduler = AsyncIOScheduler()
 
 
 def _ensure_started() -> None:
+    global _scheduler
+    loop = getattr(_scheduler, "_eventloop", None)
+    if loop is not None and loop.is_closed():
+        _scheduler = AsyncIOScheduler(event_loop=asyncio.get_running_loop())
     if not _scheduler.running:
         _scheduler.start()
 
 
 # ── Async job functions ────────────────────────────────────────────────────────
 
-async def _destroy_instance(instance: InstanceInfo) -> None:
+async def _destroy_instance(lease: leases.Lease) -> None:
     from providers import PROVIDER_MAP
 
-    provider_cls = PROVIDER_MAP.get(instance.provider)
-    if not provider_cls:
-        logger.warning("[TTL] Unknown provider for '%s', skipping destroy.", instance.name)
-        return
-
-    try:
-        ok = await provider_cls().destroy_instance(instance.id)
-        logger.info("[TTL] Auto-destroyed '%s': %s", instance.name, "ok" if ok else "FAILED")
-    except Exception as exc:
-        logger.error("[TTL] Error destroying '%s': %s", instance.name, exc)
+    await leases.release(lease, PROVIDER_MAP)
 
 
 async def _report_uptime(instance: InstanceInfo) -> None:
@@ -66,17 +63,20 @@ async def _report_uptime(instance: InstanceInfo) -> None:
 # ── Public API ─────────────────────────────────────────────────────────────────
 
 def schedule_ttl(instance: InstanceInfo, max_hours: int) -> None:
-    """Schedule automatic destruction of instance after max_hours."""
+    """Schedule the original deadline, never a fresh lifetime on restart."""
+    lease = leases.owned(instance.provider, instance.id)
+    if lease is None:
+        logger.warning("No ownership receipt for %s/%s. Skipping TTL.", instance.provider.value, instance.id)
+        return
     _ensure_started()
-    destroy_at = datetime.now() + timedelta(hours=max_hours)
     _scheduler.add_job(
         _destroy_instance,
-        trigger=DateTrigger(run_date=destroy_at),
-        args=[instance],
-        id=f"ttl_{instance.id}",
+        trigger=DateTrigger(run_date=datetime.fromtimestamp(lease.expires, tz=timezone.utc)),
+        args=[lease],
+        id=f"ttl_{instance.provider.value}_{instance.id}",
         replace_existing=True,
+        misfire_grace_time=None,
     )
-    logger.info("[Scheduler] TTL scheduled: '%s' → destroy at %s", instance.name, destroy_at.strftime("%Y-%m-%d %H:%M:%S"))
 
 
 def schedule_uptime_report(instance: InstanceInfo, interval_minutes: int) -> None:
@@ -92,9 +92,9 @@ def schedule_uptime_report(instance: InstanceInfo, interval_minutes: int) -> Non
     logger.info("[Scheduler] Uptime reporting every %dmin for '%s'", interval_minutes, instance.name)
 
 
-def cancel_instance_jobs(instance_id: str) -> None:
+def cancel_instance_jobs(instance_id: str, provider: Provider) -> None:
     """Cancel both TTL and uptime jobs for a given instance ID."""
-    for job_id in (f"ttl_{instance_id}", f"uptime_{instance_id}"):
+    for job_id in (f"ttl_{provider.value}_{instance_id}", f"uptime_{instance_id}"):
         job = _scheduler.get_job(job_id)
         if job:
             job.remove()
@@ -199,46 +199,11 @@ def schedule_readiness_watch(
     )
 
 
-async def reconcile_on_startup(provider_key: Provider, fallback_ttl_hours: int = 1) -> None:
-    """
-    Call once at process startup to re-register TTL jobs for any live instances.
-
-    Guards against the case where this process previously died and left instances
-    running with no in-memory TTL job to destroy them.  Since we don't persist the
-    original creation time, we schedule a conservative fallback TTL from *now*.
-    """
+async def reconcile_on_startup(provider_key: Provider) -> None:
+    """Recover expired allocations without adopting resources returned by a list."""
     from providers import PROVIDER_MAP
 
-    provider = PROVIDER_MAP[provider_key]()
-    try:
-        instances = await provider.list_instances()
-    except Exception as exc:
-        logger.warning("[Reconcile] Could not list %s instances: %s", provider_key.value, exc)
-        return
-
-    active_statuses = {"pending", "initializing", "running"}
-    orphans = [i for i in instances if i.status in active_statuses]
-
-    if not orphans:
-        return
-
-    logger.info("[Reconcile] Found %d live instance(s) on startup — re-registering TTL jobs.", len(orphans))
-    for inst in orphans:
-        # Only re-register if there is no existing TTL job (i.e. process was restarted)
-        if _scheduler.get_job(f"ttl_{inst.id}"):
-            continue
-        destroy_at = datetime.now() + timedelta(hours=fallback_ttl_hours)
-        _scheduler.add_job(
-            _destroy_instance,
-            trigger=DateTrigger(run_date=destroy_at),
-            args=[inst],
-            id=f"ttl_{inst.id}",
-            replace_existing=True,
-        )
-        logger.info(
-            "[Reconcile] Re-registered TTL for orphaned instance '%s' (status=%s) → destroy at %s (fallback %dh from now)",
-            inst.name, inst.status, destroy_at.strftime("%H:%M:%S"), fallback_ttl_hours,
-        )
+    await leases.sweep(PROVIDER_MAP, only=provider_key)
 
 
 # ── Internal watchdog job ──────────────────────────────────────────────────────
@@ -269,14 +234,12 @@ async def _watchdog_stuck_pending(provider_key: Provider, timeout_minutes: int) 
 
         if age_minutes >= timeout_minutes:
             logger.warning(
-                "[Watchdog] '%s' stuck in '%s' for %.0fmin (limit=%dmin) — destroying.",
+                "[Watchdog] '%s' stuck in '%s' for %.0fmin (limit=%dmin), checking ownership.",
                 inst.name, inst.status, age_minutes, timeout_minutes,
             )
-            try:
-                await provider.destroy_instance(inst.id)
-                cancel_instance_jobs(inst.id)
-            except Exception as exc:
-                logger.error("[Watchdog] Failed to destroy '%s': %s", inst.name, exc)
+            lease = leases.owned(provider_key, inst.id)
+            if lease and await leases.release(lease, PROVIDER_MAP):
+                cancel_instance_jobs(inst.id, provider_key)
 
 
 def get_scheduler() -> AsyncIOScheduler:

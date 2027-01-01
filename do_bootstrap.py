@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -293,6 +294,7 @@ async def create_droplet(
     project_id: str = PROJECT_ID,
     image: str = GPU_IMAGE,
     extra_tags: list[str] | None = None,
+    on_allocated: Callable[[str], None] | None = None,
 ) -> DropletInfo:
     """
     Idempotent. Creates a DO droplet and polls until active.
@@ -305,6 +307,8 @@ async def create_droplet(
     # Idempotency: don't create if one already exists
     existing = find_existing_droplet(token, name)
     if existing:
+        if on_allocated is not None:
+            raise RuntimeError("Unowned droplet with this name already exists")
         return existing
 
     region = find_available_region(token, size)
@@ -332,6 +336,8 @@ async def create_droplet(
         )
 
     droplet_id = resp.json()["droplet"]["id"]
+    if on_allocated is not None:
+        on_allocated(str(droplet_id))
     logger.info("Droplet created (ID=%s). Polling for active state...", droplet_id)
 
     info = await _poll_until_active(token, droplet_id, name)
