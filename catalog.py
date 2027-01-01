@@ -44,12 +44,19 @@ _CATALOG: dict[int, list[ModelRecommendation]] = {
 }
 # fmt: on
 
-_TIERS = sorted(_CATALOG.keys())
-
-
 def get_compatible_models(vram_gb: int) -> list[ModelRecommendation]:
-    """Return the model list for the smallest catalog tier >= vram_gb."""
-    for tier in _TIERS:
-        if vram_gb <= tier:
-            return _CATALOG[tier]
-    return _CATALOG[_TIERS[-1]]
+    """Prefer the closest fitting tier, retaining smaller models without duplicates."""
+    choices: dict[str, ModelRecommendation] = {}
+    for tier in sorted(_CATALOG, key=lambda gb: (gb > vram_gb, abs(gb - vram_gb))):
+        for model in _CATALOG[tier]:
+            if model.vram_required_gb <= vram_gb:
+                choices.setdefault(model.repo_id, model)
+    return list(choices.values())
+
+
+def minimum_vram(repo_id: str) -> int | None:
+    """Unknown models have no catalog estimate."""
+    return min(
+        (m.vram_required_gb for models in _CATALOG.values() for m in models if m.repo_id == repo_id),
+        default=None,
+    )
