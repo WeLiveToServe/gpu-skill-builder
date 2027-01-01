@@ -218,7 +218,11 @@ async def probe_openai_compatible_endpoint(
                 health_ok=True,
             )
 
-        served_model_ids = [str(item.get("id", "")) for item in payload.get("data", []) if item.get("id")]
+        data = payload.get("data") if isinstance(payload, dict) else None
+        served_model_ids = [
+            item["id"] for item in (data if isinstance(data, list) else [])
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+        ]
         if expected_model and expected_model not in served_model_ids:
             return EndpointProbeResult(
                 classification=ProbeClassification.WRONG_MODEL,
@@ -291,11 +295,25 @@ async def probe_openai_compatible_endpoint(
                 smoke_model_id=smoke_model_id,
             )
 
-    choices = smoke_payload.get("choices") or []
-    if not choices:
+    choices = smoke_payload.get("choices") if isinstance(smoke_payload, dict) else None
+    first = choices[0] if isinstance(choices, list) and choices else None
+    message = first.get("message") if isinstance(first, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(smoke_payload, dict) and smoke_payload.get("model", smoke_model_id) != smoke_model_id:
+        return EndpointProbeResult(
+            classification=ProbeClassification.WRONG_MODEL,
+            detail="smoke response identified a different model",
+            endpoint_url=instance.endpoint_url,
+            expected_model_id=expected_model,
+            served_model_ids=served_model_ids,
+            health_ok=True,
+            models_ok=True,
+            smoke_model_id=smoke_model_id,
+        )
+    if not isinstance(content, str) or not content.strip():
         return EndpointProbeResult(
             classification=ProbeClassification.UNHEALTHY,
-            detail="smoke prompt returned no choices",
+            detail="smoke prompt returned no message content",
             endpoint_url=instance.endpoint_url,
             expected_model_id=expected_model,
             served_model_ids=served_model_ids,

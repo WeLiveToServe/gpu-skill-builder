@@ -154,7 +154,10 @@ result = await run_skill(
 
 if result.success:
     checked = await ensure_active_endpoint(result)
-    print(checked.instance.endpoint_url)
+    if checked.success and checked.readiness_state == "verified-ready":
+        print(checked.instance.endpoint_url)
+    else:
+        print(checked.message)  # retry the original result if it is still warming
 ```
 
 Pass all three of `provider`, `hardware_slug`, and `model_repo_id` to bypass prompts.
@@ -162,7 +165,7 @@ Pass all three of `provider`, `hardware_slug`, and `model_repo_id` to bypass pro
 Important current contract:
 
 - `run_skill()` means the infrastructure path succeeded.
-- `ensure_active_endpoint()` means the endpoint passed the stricter readiness probe and is the right function to call before real model usage in long-lived sessions.
+- Check for `verified-ready` after `ensure_active_endpoint()`. A missing URL or changed model cannot pass verification. A configured fallback has a separate `fallback-active` state.
 - `result.harness_handoff` is non-secret and safe to pass to sibling harness repos; it contains resolved base URL, model name, profile IDs, and expected env key names, but no credentials.
 
 ## Supported Providers

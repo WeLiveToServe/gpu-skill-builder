@@ -244,26 +244,33 @@ async def ensure_active_endpoint(result: GpuProvisionResult) -> GpuProvisionResu
             primary_provider_error=detail,
         )
 
-    if current.status not in ACTIVE_STATUSES and not current.endpoint_url:
+    if not current.endpoint_url.strip():
+        return GpuProvisionResult(
+            success=False, instance=current, readiness_state=READINESS_PROVISIONED,
+            message=f"No endpoint URL yet (status={current.status}). Check this instance again before use.",
+        )
+
+    # The original handoff is the contract. A provider refresh can report a
+    # different model after a swap or lose the requested serving alias.
+    expected = hydrate_instance_runtime_metadata(inst)
+    expected_id = expected.served_model_name or expected.model_repo_id
+    if (not expected_id or current.provider != inst.provider or current.id != inst.id
+            or current.status.lower() in {"failed", "error", "stopped", "terminated", "deleted"}
+            or (current.model_repo_id and current.model_repo_id != inst.model_repo_id)
+            or (current.served_model_name and current.served_model_name != expected_id)):
+        return GpuProvisionResult(
+            success=False, instance=current, readiness_state=READINESS_PROVISIONED,
+            message="Refreshed provider state does not match the requested endpoint.",
+        )
+
+    current = expected.model_copy(update={"endpoint_url": current.endpoint_url, "status": current.status})
+    probe = await probe_openai_compatible_endpoint(current, expected_model_id=expected_id)
+    if probe.classification != ProbeClassification.READY:
         return _fallback_result(
             instance_name=inst.name,
-            reason=f"{inst.provider.value} status is '{current.status}'",
-            primary_provider_error=f"status={current.status}",
+            reason=f"{inst.provider.value} endpoint probe returned {probe.classification.value}: {probe.detail}",
+            primary_provider_error=f"{probe.classification.value}: {probe.detail}",
         )
-
-    current = hydrate_instance_runtime_metadata(current, harness_profile_id=inst.harness_profile_id)
-
-    if current.endpoint_url:
-        probe = await probe_openai_compatible_endpoint(
-            current,
-            expected_model_id=current.served_model_name or current.model_repo_id or None,
-        )
-        if probe.classification != ProbeClassification.READY:
-            return _fallback_result(
-                instance_name=inst.name,
-                reason=f"{inst.provider.value} endpoint probe returned {probe.classification.value}: {probe.detail}",
-                primary_provider_error=f"{probe.classification.value}: {probe.detail}",
-            )
 
     return _result_from_instance(
         instance=current,
