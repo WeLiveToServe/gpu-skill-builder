@@ -21,6 +21,9 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
+from pathlib import Path
+
+from filelock import FileLock, Timeout
 
 from catalog import get_compatible_models
 from config import settings
@@ -387,58 +390,73 @@ async def run_skill(
         )
 
     # ── Guardrail 2 & 3: idempotency + concurrency cap ────────────────────────
-    provider_inst = PROVIDER_MAP[provider_key]()
+    # Serialize inventory and creation across sessions sharing a home directory.
+    # Never block the event loop waiting on another caller's long model download.
+    lock = FileLock(str(Path.home() / f".gpu-skill-{provider_key.value}.lock"))
     try:
-        existing = await provider_inst.list_instances()
+        lock.acquire(timeout=0)
+    except Timeout:
+        return GpuProvisionResult(success=False, message="Provider launch already in progress. Check inventory later.")
+    except OSError:
+        return GpuProvisionResult(success=False, message="Cannot acquire the provider launch lock.")
 
-        # Idempotency: return the instance if it already exists and is active
-        for inst in existing:
-            if inst.name == instance_name and inst.status in ACTIVE_STATUSES:
-                logger.info("[Guard] '%s' already exists (status=%s) — returning it.", instance_name, inst.status)
-                inst = apply_runtime_selection(inst, selection)
-                return _result_from_instance(
-                    instance=inst,
-                    message=f"Existing instance returned (status={inst.status}).",
-                    readiness_state=READINESS_PROVISIONED,
-                )
-
-        # Concurrency cap: reject if too many instances already live
-        active_count = sum(1 for i in existing if i.status in ACTIVE_STATUSES)
-        if active_count >= settings.max_concurrent_instances:
-            names = [i.name for i in existing if i.status in ACTIVE_STATUSES]
+    try:
+        provider_inst = PROVIDER_MAP[provider_key]()
+        try:
+            existing = await provider_inst.list_instances()
+        except Exception as exc:
             return GpuProvisionResult(
                 success=False,
-                message=(
-                    f"Concurrency cap reached: {active_count}/{settings.max_concurrent_instances} "
-                    f"instances active {names}. Destroy one before creating another."
-                ),
+                message=f"Cannot verify {provider_key.value} inventory ({type(exc).__name__}). No launch attempted.",
             )
-    except Exception as exc:
-        logger.warning("[Guard] Could not check existing instances: %s", exc)
 
-    # ── Provision ─────────────────────────────────────────────────────────────
-    request = GpuProvisionRequest(
-        provider=provider_key,
-        hardware_slug=hardware.slug,
-        model_repo_id=model.repo_id,
-        instance_name=instance_name,
-        region=region,
-        max_deployment_hours=max_hours,
-        deployment_profile_id=selection.deployment_profile.id,
-        model_profile_id=selection.model_profile.id,
-        harness_profile_id=selection.harness_profile.id,
-    )
+        matches = [item for item in existing if item.name == instance_name]
+        if matches:
+            inst = matches[0]
+            if (len(matches) != 1 or inst.status not in ACTIVE_STATUSES
+                    or inst.provider != provider_key or inst.hardware_slug != hardware.slug
+                    or inst.model_repo_id != model.repo_id
+                    or (inst.deployment_profile_id and inst.deployment_profile_id != selection.deployment_profile.id)):
+                return GpuProvisionResult(success=False, message="Instance name is in use by a different configuration or state.")
+            return _result_from_instance(
+                instance=apply_runtime_selection(inst, selection),
+                message=f"Existing instance returned (status={inst.status}).",
+                readiness_state=READINESS_PROVISIONED,
+            )
 
-    logger.info("Provisioning instance '%s' on %s...", instance_name, provider_key.value)
-    try:
-        instance = await provider_inst.create_instance(request)
-    except Exception as exc:
-        error_detail = classify_http_error(exc)
-        return _fallback_result(
+        # A failed probe or cold start is not evidence that capacity was released.
+        active_count = sum(i.status not in {"deleted", "terminated"} for i in existing)
+        if active_count >= settings.max_concurrent_instances:
+            return GpuProvisionResult(
+                success=False,
+                message=f"Concurrency cap reached: {active_count}/{settings.max_concurrent_instances} instances.",
+            )
+
+        request = GpuProvisionRequest(
+            provider=provider_key,
+            hardware_slug=hardware.slug,
+            model_repo_id=model.repo_id,
             instance_name=instance_name,
-            reason=f"{provider_key.value} provisioning failed: {error_detail}",
-            primary_provider_error=error_detail,
+            region=region,
+            max_deployment_hours=max_hours,
+            deployment_profile_id=selection.deployment_profile.id,
+            model_profile_id=selection.model_profile.id,
+            harness_profile_id=selection.harness_profile.id,
         )
+
+        logger.info("Provisioning instance '%s' on %s...", instance_name, provider_key.value)
+        try:
+            instance = await provider_inst.create_instance(request)
+        except Exception as exc:
+            error_detail = classify_http_error(exc)
+            return _fallback_result(
+                instance_name=instance_name,
+                reason=f"{provider_key.value} provisioning failed: {error_detail}",
+                primary_provider_error=error_detail,
+            )
+    finally:
+        lock.release()
+
     try:
         instance = InstanceInfo.model_validate(instance)
     except Exception as exc:

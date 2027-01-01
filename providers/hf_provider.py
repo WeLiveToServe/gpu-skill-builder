@@ -41,7 +41,6 @@ class HuggingFaceProvider(GpuProvider):
     async def list_hardware(self) -> list[HardwareTier]:
         return HF_HARDWARE
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
     async def create_instance(self, request: GpuProvisionRequest) -> InstanceInfo:
         selection = resolve_runtime_selection(
             provider=request.provider,
@@ -114,7 +113,10 @@ class HuggingFaceProvider(GpuProvider):
                 timeout=15.0,
             )
             resp.raise_for_status()
-        return [hydrate_instance_runtime_metadata(self._parse_endpoint(e)) for e in resp.json().get("items", [])]
+        payload = resp.json()
+        if payload.get("next") or payload.get("nextPageToken") or "next" in resp.links:
+            raise RuntimeError("Incomplete endpoint inventory: further pages available")
+        return [hydrate_instance_runtime_metadata(self._parse_endpoint(e)) for e in payload["items"]]
 
     def _parse_endpoint(self, data: dict) -> InstanceInfo:
         compute = data.get("compute", {})

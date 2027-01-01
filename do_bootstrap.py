@@ -279,9 +279,10 @@ def find_existing_droplet(token: str, name: str) -> DropletInfo | None:
     for d in resp.json().get("droplets", []):
         if d["name"] == name and d["status"] in ("new", "active"):
             ip = _extract_ip(d)
-            if ip:
-                logger.info("Found existing droplet '%s' (ID=%s, IP=%s). Reusing.", name, d["id"], ip)
-                return _to_info(d, ip)
+            if not ip:
+                raise RuntimeError("A droplet with this name is awaiting an IP address.")
+            logger.info("Found existing droplet '%s' (ID=%s, IP=%s).", name, d["id"], ip)
+            return _to_info(d, ip)
     return None
 
 

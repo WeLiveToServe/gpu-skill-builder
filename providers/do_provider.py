@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import httpx
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from config import settings
 from do_bootstrap import (
@@ -179,7 +178,6 @@ class DigitalOceanProvider(GpuProvider):
             )
         return tiers
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=5, max=30))
     async def create_instance(self, request: GpuProvisionRequest) -> InstanceInfo:
         selection = resolve_runtime_selection(
             provider=request.provider,
@@ -237,8 +235,11 @@ class DigitalOceanProvider(GpuProvider):
         async with httpx.AsyncClient(headers=_headers(self.token), timeout=15) as client:
             resp = await client.get(f"{DO_API}/droplets?tag_name=agent-harness&per_page=200")
             resp.raise_for_status()
+        payload = resp.json()
+        if payload.get("links", {}).get("pages", {}).get("next"):
+            raise RuntimeError("Incomplete droplet inventory: further pages available")
         result = []
-        for d in resp.json().get("droplets", []):
+        for d in payload["droplets"]:
             nets = d.get("networks", {}).get("v4", [])
             ip = next((n["ip_address"] for n in nets if n["type"] == "public"), "")
             instance = InstanceInfo(

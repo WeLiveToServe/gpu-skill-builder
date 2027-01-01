@@ -30,7 +30,10 @@ You run it, or another agent calls it, and the repo provisions an OpenAI-compati
 - periodic uptime reporting
 - stuck-pending watchdog protection
 - per-instance spend guardrails
-- concurrency and idempotency guardrails
+- a per-provider launch lock shared by local sessions using the same home directory.
+  Inventory errors and name conflicts block creation. Only matching, active instances
+  are reused. Check provider state after an ambiguous create response before retrying.
+  Independent hosts require external coordination.
 - optional Telegram-backed fleet monitoring and readiness tracking
 
 The resulting endpoint is intended for open-source coding harnesses that speak OpenAI chat-completions style APIs.
