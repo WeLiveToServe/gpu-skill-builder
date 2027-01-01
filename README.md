@@ -136,6 +136,10 @@ This walks through a deterministic three-step selection flow:
 2. hardware tier
 3. model
 
+Catalog recommendations use the model's declared VRAM requirement, including on cards between tiers.
+A known oversized model is rejected in agent mode too. Estimates exclude extra runtime overhead
+such as a long context cache. Custom models without catalog estimates still need sizing.
+
 It shows a summary and asks for confirmation before spending anything.
 
 ### Agent Mode

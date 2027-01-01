@@ -22,7 +22,7 @@ import asyncio
 import concurrent.futures
 import logging
 
-from catalog import get_compatible_models
+from catalog import get_compatible_models, minimum_vram
 from config import settings
 from endpoint_probe import ProbeClassification, probe_openai_compatible_endpoint
 from handoff import build_harness_handoff_manifest
@@ -340,6 +340,8 @@ async def run_skill(
     else:
         provider_key = _pick_provider()
         hardware = await _pick_hardware(provider_key)
+        if not get_compatible_models(hardware.vram_gb):
+            return GpuProvisionResult(success=False, message="No catalog models fit the available VRAM.")
         model = _pick_model(hardware)
         selection = None
 
@@ -371,6 +373,17 @@ async def run_skill(
             model_profile_id=model_profile_id or "",
             deployment_profile_id=deployment_profile_id or "",
             harness_profile_id=harness_profile_id or "",
+        )
+
+    # A generated profile must not bypass the catalog's memory requirement.
+    resolved_id = selection.model_profile.provider_model_id
+    if model_repo_id and resolved_id != model_repo_id:
+        return GpuProvisionResult(success=False, message="Model profile does not match the requested model.")
+    required = minimum_vram(resolved_id)
+    if required is not None and required > hardware.vram_gb:
+        return GpuProvisionResult(
+            success=False,
+            message=f"{resolved_id} requires {required} GB VRAM, hardware has {hardware.vram_gb} GB.",
         )
 
     # ── Guardrail 1: pre-flight cost estimate ──────────────────────────────────
