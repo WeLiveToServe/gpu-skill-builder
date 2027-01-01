@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+from urllib.parse import urlsplit
 from enum import Enum
 
 import httpx
@@ -84,7 +86,19 @@ def classification_to_provider_status(classification: ProbeClassification) -> st
 
 def _headers_for_instance(instance: InstanceInfo) -> tuple[dict[str, str], str | None]:
     headers: dict[str, str] = {}
+    url = urlsplit(instance.endpoint_url)
+    host = url.hostname or ""
+    if instance.provider == Provider.MODAL:
+        if url.scheme != "https" or not host.endswith(".modal.run"):
+            return headers, "Expected a Modal HTTPS endpoint"
+        key = os.environ.get("MODAL_PROXY_KEY", "").strip()
+        secret = os.environ.get("MODAL_PROXY_SECRET", "").strip()
+        if not key or not secret:
+            return headers, "Modal proxy credentials required"
+        headers.update({"Modal-Key": key, "Modal-Secret": secret})
     if instance.provider == Provider.HUGGINGFACE:
+        if url.scheme != "https" or not host.endswith(".endpoints.huggingface.cloud"):
+            return headers, "Expected a Hugging Face HTTPS endpoint"
         token = settings.hf_token.strip()
         if not token:
             return headers, "HF_TOKEN is required to probe Hugging Face endpoints"

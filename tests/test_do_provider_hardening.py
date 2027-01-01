@@ -139,6 +139,7 @@ class TestDoProviderReadAndDestroy:
             return _FakeAsyncClient(response_get=_FakeResponse(200, list_payload))
 
         with patch("providers.do_provider.resolve_token", return_value="dop_v1_test"), \
+             patch("providers.do_provider.forward_endpoint", return_value="http://127.0.0.1:9000"), \
              patch("providers.do_provider.httpx.AsyncClient", side_effect=client_factory), \
              patch(
                  "providers.do_provider._load_state",
@@ -163,7 +164,7 @@ class TestDoProviderReadAndDestroy:
             listed = run(provider.list_instances())
 
         assert got.status == "running"
-        assert got.endpoint_url == "http://2.3.4.5:8000"
+        assert got.endpoint_url == "http://127.0.0.1:9000"
         assert got.model_repo_id == "google/gemma-2-2b-it"
         assert got.runtime_kind == "vllm"
         assert got.deployment_profile_id == "digitalocean-vllm-generic"
@@ -171,8 +172,8 @@ class TestDoProviderReadAndDestroy:
         assert len(listed) == 2
         assert listed[0].status == "running"
         assert listed[1].status == "pending"
-        assert listed[0].endpoint_url == "http://2.3.4.5:8000"
-        assert listed[1].endpoint_url == "http://6.7.8.9:8000"
+        assert listed[0].endpoint_url == "http://127.0.0.1:9000"
+        assert listed[1].endpoint_url == ""
         assert listed[1].model_repo_id == "meta-llama/Llama-3.1-8B-Instruct"
         assert listed[1].runtime_kind == "vllm"
         assert listed[1].endpoint_class == "openai-compatible"
@@ -233,7 +234,8 @@ class TestRemoteVllmSafety:
 
     def test_uses_positional_args_and_static_script(self):
         spawn = AsyncMock(return_value=_FakeProc(b"MODEL_SWAP_OK\n"))
-        with patch("remote_vllm.asyncio.create_subprocess_exec", new=spawn):
+        with patch("remote_vllm.asyncio.create_subprocess_exec", new=spawn), \
+             patch("remote_vllm.forward_endpoint", return_value="http://127.0.0.1:9000"):
             endpoint = run(
                 deploy_vllm_remote(
                     ip="1.2.3.4",
@@ -243,7 +245,9 @@ class TestRemoteVllmSafety:
                 )
             )
 
-        assert endpoint == "http://1.2.3.4:8000"
+        assert endpoint == "http://127.0.0.1:9000"
+        assert "hf_xxx" not in str(spawn.await_args)
+        assert "StrictHostKeyChecking=accept-new" in spawn.await_args.args
         call_args = spawn.await_args.args
         assert call_args[0] == "ssh"
         assert "--" in call_args

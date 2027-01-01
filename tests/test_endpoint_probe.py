@@ -131,10 +131,13 @@ async def test_probe_marks_unreachable_on_request_error():
 
 
 @pytest.mark.asyncio
-async def test_probe_detects_modal_scaled_to_zero():
+async def test_probe_detects_modal_scaled_to_zero(monkeypatch):
+    monkeypatch.setenv("MODAL_PROXY_KEY", "test-key")
+    monkeypatch.setenv("MODAL_PROXY_SECRET", "test-secret")
     inst = _instance(provider=Provider.MODAL)
+    inst.endpoint_url = "https://test.modal.run"
     responses = {
-        ("GET", "https://example.test/health"): _FakeResponse(
+        ("GET", "https://test.modal.run/health"): _FakeResponse(
             404,
             text="App for invoked web endpoint is stopped",
         ),

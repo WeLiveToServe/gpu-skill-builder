@@ -190,6 +190,9 @@ HF_TOKEN=
 DIGITALOCEAN_ACCESS_TOKEN=
 MODAL_TOKEN_ID=
 MODAL_TOKEN_SECRET=
+MODAL_PROXY_KEY=
+MODAL_PROXY_SECRET=
+GPU_MODAL_HF_SECRET=
 OPENROUTER_API_KEY=
 OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
 OPENROUTER_MODEL=qwen/qwen3.6-plus
@@ -204,6 +207,19 @@ GPU_MONITOR_READINESS_TIMEOUT_MINUTES=20
 GPU_MONITOR_STALE_AFTER_MINUTES=10
 GPU_MONITOR_UNHEALTHY_AUTO_STOP_MINUTES=0
 ```
+
+DigitalOcean vLLM listens on remote loopback. Access uses an SSH forward on
+the calling host. Keep the calling process alive when consuming the URL.
+The deployment accepts new host keys on first use and rejects changed keys.
+Subsequent forwards require a known key. The remote service reads model
+credentials from a root-only environment file.
+
+Modal requires [proxy tokens](https://modal.com/docs/guide/webhook-proxy-auth).
+Supply the proxy key and secret as the Modal-Key and Modal-Secret headers on
+client requests. For gated models set GPU_MODAL_HF_SECRET to the name of a
+[workspace secret](https://modal.com/docs/guide/secrets) containing HF_TOKEN.
+Redeploy old endpoints to apply these defaults. Rotate any credentials that
+may have been exposed by an earlier generated application.
 
 Settings precedence is:
 
