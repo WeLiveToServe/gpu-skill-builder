@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import logging
+
 import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -19,9 +22,10 @@ from profile_registry import (
     apply_runtime_selection,
     hydrate_instance_runtime_metadata,
     resolve_runtime_selection,
+    resolve_runtime_selection_for_instance,
 )
 from providers.base import GpuProvider
-from remote_vllm import DEFAULT_VLLM_PORT, deploy_vllm_remote
+from remote_vllm import deploy_vllm_remote, forward_endpoint
 
 
 def _normalize_status(status: str) -> str:
@@ -31,8 +35,16 @@ def _normalize_status(status: str) -> str:
     }.get(status, status)
 
 
-def _build_endpoint_url(ip: str, port: int = DEFAULT_VLLM_PORT) -> str:
-    return f"http://{ip}:{port}" if ip else ""
+async def _with_forward(instance: InstanceInfo, ip: str) -> InstanceInfo:
+    if ip and instance.status == "running" and instance.model_repo_id:
+        selection = resolve_runtime_selection_for_instance(instance)
+        try:
+            instance.endpoint_url = await asyncio.to_thread(
+                forward_endpoint, ip, selection.deployment_profile.runtime.port, SSH_KEY_PATH
+            )
+        except (OSError, RuntimeError) as exc:
+            logging.getLogger(__name__).warning("Forward unavailable for %s: %s", instance.id, exc)
+    return instance
 
 
 def _load_model_map() -> dict[str, str]:
@@ -138,7 +150,7 @@ def _to_instance_info(d: DropletInfo, model_repo_id: str = "", endpoint_url: str
         hardware_slug=d.size,
         model_repo_id=model_repo_id,
         status=_normalize_status(d.status),
-        endpoint_url=endpoint_url or _build_endpoint_url(d.ip),
+        endpoint_url=endpoint_url,
         region=d.region,
     )
 
@@ -220,10 +232,10 @@ class DigitalOceanProvider(GpuProvider):
             hardware_slug=d["size_slug"],
             model_repo_id=_lookup_model_repo_id(str(d["id"])),
             status=_normalize_status(d["status"]),
-            endpoint_url=_build_endpoint_url(ip),
             region=d["region"]["slug"],
         )
-        return _apply_saved_runtime_metadata(instance, _lookup_runtime_meta(str(d["id"])))
+        instance = _apply_saved_runtime_metadata(instance, _lookup_runtime_meta(str(d["id"])))
+        return await _with_forward(instance, ip)
 
     async def destroy_instance(self, instance_id: str) -> bool:
         async with httpx.AsyncClient(headers=_headers(self.token), timeout=15) as client:
@@ -248,8 +260,8 @@ class DigitalOceanProvider(GpuProvider):
                 hardware_slug=d["size_slug"],
                 model_repo_id=_lookup_model_repo_id(str(d["id"])),
                 status=_normalize_status(d["status"]),
-                endpoint_url=_build_endpoint_url(ip),
                 region=d["region"]["slug"],
             )
-            result.append(_apply_saved_runtime_metadata(instance, _lookup_runtime_meta(str(d["id"]))))
+            instance = _apply_saved_runtime_metadata(instance, _lookup_runtime_meta(str(d["id"])))
+            result.append(await _with_forward(instance, ip))
         return result

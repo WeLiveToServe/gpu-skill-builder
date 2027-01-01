@@ -11,6 +11,11 @@ Requires on the remote VM: vLLM pre-installed, systemd, Python 3, curl.
 from __future__ import annotations
 
 import asyncio
+import atexit
+import ipaddress
+import socket
+import subprocess
+import threading
 import base64
 import logging
 import re
@@ -50,19 +55,12 @@ if echo "$MODEL_ID" | grep -qi 'gemma-4'; then
   fi
 fi
 
-echo '[2/6] stopping existing vLLM processes'
+echo '[2/6] stopping the managed vLLM unit'
 systemctl stop vllm.service >/dev/null 2>&1 || true
-
-if ss -ltnp | grep -q ":$PORT "; then
-  pids=$(ss -ltnp | awk -v p=":$PORT" '$0 ~ p {print $NF}' | sed -E 's/.*pid=([0-9]+).*/\\1/' | sort -u)
-  if [ -n "$pids" ]; then
-    kill -TERM $pids || true
-    sleep 3
-    kill -KILL $pids || true
-  fi
+if ss -ltnH "sport = :$PORT" | grep -q .; then
+  echo 'port already in use'
+  exit 1
 fi
-pkill -f "vllm serve" || true
-sleep 2
 
 echo '[3/6] writing systemd unit'
 python3 - <<'PY'
@@ -72,13 +70,11 @@ from pathlib import Path
 
 content = base64.b64decode(os.environ["SERVICE_B64"]).decode("utf-8")
 hf_token = os.environ.get("HF_TOKEN", "")
-hf_lines = ""
-if hf_token:
-    hf_lines = (
-        f"Environment=HF_TOKEN={hf_token}\\n"
-        f"Environment=HUGGING_FACE_HUB_TOKEN={hf_token}\\n"
-    )
-content = content.replace("__HF_ENV_LINES__\\n", hf_lines)
+import tempfile
+with tempfile.NamedTemporaryFile(dir="/etc", mode="w", delete=False) as env:
+    if hf_token:
+        env.write(f"HF_TOKEN={hf_token}\\nHUGGING_FACE_HUB_TOKEN={hf_token}\\n")
+os.replace(env.name, "/etc/vllm-hub.env")
 Path("/etc/systemd/system/vllm.service").write_text(content, encoding="utf-8")
 PY
 
@@ -158,7 +154,7 @@ def render_vllm_runtime_args(
     args = [
         model_id,
         "--host",
-        "0.0.0.0",
+        "127.0.0.1",
         "--port",
         str(port),
     ]
@@ -202,6 +198,8 @@ def render_vllm_runtime_args(
         args.append("--no-enable-prefix-caching")
     if runtime.chunked_prefill_policy == "enabled":
         args.append("--enable-chunked-prefill")
+    if any(arg.split("=", 1)[0] in {"--host", "--api-key"} for arg in runtime.extra_args):
+        raise ValueError("Profiles cannot override the listener or embed credentials")
     args.extend(runtime.extra_args)
     return args
 
@@ -247,7 +245,7 @@ def render_vllm_service_unit(
             "Type=simple",
             "User=root",
             "WorkingDirectory=/root",
-            "__HF_ENV_LINES__",
+            "EnvironmentFile=/etc/vllm-hub.env",
             f"ExecStart={command}",
             "Restart=on-failure",
             "RestartSec=10",
@@ -319,12 +317,15 @@ async def deploy_vllm_remote(
     SSH into a running VM, load model_id under systemd vllm.service,
     wait for the health probe, and return the OpenAI-compatible endpoint URL.
 
-    Returns: "http://<ip>:<port>"
+    Returns the URL of a process-scoped loopback SSH forward.
     Raises: RuntimeError on SSH failure, service crash, health timeout, or model mismatch.
     """
     _validate_model_id(model_id)
     if hf_token:
         _validate_token(hf_token, "hf_token")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", hf_token):
+            raise ValueError("Invalid hf_token")
+    ip = str(ipaddress.IPv4Address(ip))
 
     resolved_model_profile = model_profile or _default_model_profile(model_id)
     resolved_deployment_profile = deployment_profile or _default_deployment_profile(
@@ -355,8 +356,7 @@ async def deploy_vllm_remote(
     logger.info("  Model load may take several minutes — standing by...")
 
     remote_cmd: list[str] = []
-    if hf_token:
-        remote_cmd.extend(["env", f"HF_TOKEN={hf_token}", f"HUGGING_FACE_HUB_TOKEN={hf_token}"])
+    _validate_model_id(served_model_name)
     remote_cmd.extend(
         [
             "bash",
@@ -375,7 +375,9 @@ async def deploy_vllm_remote(
         "-i",
         str(ssh_key_path),
         "-o",
-        "StrictHostKeyChecking=no",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "BatchMode=yes",
         "-o",
         "ConnectTimeout=30",
         "-o",
@@ -389,13 +391,17 @@ async def deploy_vllm_remote(
         stderr=asyncio.subprocess.STDOUT,
     )
 
-    stdout, _ = await proc.communicate(input=_REMOTE_SCRIPT.encode())
+    # Transmit the validated token only over the encrypted stdin pipe.
+    script = f"export HF_TOKEN={hf_token or ''}\n" + _REMOTE_SCRIPT
+    stdout, _ = await proc.communicate(input=script.encode())
     output = stdout.decode(errors="replace")
+    if hf_token:
+        output = output.replace(hf_token, "[redacted]")
 
     for line in output.splitlines():
         logger.info("  [remote] %s", line)
 
-    if "MODEL_SWAP_OK" not in output:
+    if proc.returncode != 0 or "MODEL_SWAP_OK" not in output:
         raise RuntimeError(
             f"vLLM deploy failed on {ip} for model {model_id!r}.\n"
             f"SSH exit code: {proc.returncode}\n"
@@ -403,6 +409,48 @@ async def deploy_vllm_remote(
             + "\n".join(output.splitlines()[-40:])
         )
 
-    endpoint_url = f"http://{ip}:{runtime.port}"
-    logger.info("deploy_vllm_remote: endpoint ready — %s", endpoint_url)
-    return endpoint_url
+    return await asyncio.to_thread(forward_endpoint, ip, runtime.port, ssh_key_path)
+
+
+# Keep the local forwarding process alive across asyncio.run() calls. The remote
+# cat exits on EOF when this process exits, including an abrupt parent exit.
+_forwards: dict[tuple[str, int, str], tuple[subprocess.Popen, str]] = {}
+_forward_lock = threading.Lock()
+
+
+def forward_endpoint(ip: str, port: int, key: str | Path) -> str:
+    ip = str(ipaddress.IPv4Address(ip))
+    identity = (ip, port, str(key))
+    with _forward_lock:
+        existing = _forwards.get(identity)
+        if existing and existing[0].poll() is None:
+            return existing[1]
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            local_port = sock.getsockname()[1]
+        proc = subprocess.Popen(
+            ["ssh", "-T", "-i", str(key), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+             "-o", "StrictHostKeyChecking=yes", "-o", "ExitOnForwardFailure=yes",
+             "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+             "-L", f"127.0.0.1:{local_port}:127.0.0.1:{port}", f"root@{ip}",
+             "echo ready && cat >/dev/null"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        # The SSH connection timeout does not cover a hanging remote shell.
+        line = []
+        reader = threading.Thread(target=lambda: line.append(proc.stdout.readline(64).strip()), daemon=True)
+        reader.start()
+        reader.join(timeout=30)
+        if line != [b"ready"] or proc.poll() is not None:
+            proc.stdin.close()
+            raise RuntimeError("SSH forwarding was not established")
+        url = f"http://127.0.0.1:{local_port}"
+        _forwards[identity] = (proc, url)
+        return url
+
+
+@atexit.register
+def _close_forwards() -> None:
+    for proc, _ in _forwards.values():
+        proc.stdin.close()

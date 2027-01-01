@@ -132,7 +132,7 @@ def normalize_gpu(gpu: str) -> str:
 
 # ── App file generation ───────────────────────────────────────────────────────
 
-def _generate_app_file(app_name: str, gpu_slug: str, model_id: str, hf_token: str | None = None) -> Path:
+def _generate_app_file(app_name: str, gpu_slug: str, model_id: str) -> Path:
     """
     Writes a Modal app Python file to modal_apps/{app_name}.py.
     Returns the path.
@@ -143,14 +143,9 @@ def _generate_app_file(app_name: str, gpu_slug: str, model_id: str, hf_token: st
     safe_model = model_id.replace('"', '\\"')
     safe_app   = app_name.replace('"', '\\"')
 
-    secret_block = "        "
-    if hf_token:
-        secret_block = (
-            "        secrets=[modal.Secret.from_dict({"
-            f"\"HF_TOKEN\": \"{hf_token}\", "
-            f"\"HUGGING_FACE_HUB_TOKEN\": \"{hf_token}\""
-            "})],"
-        )
+    # Only a workspace secret name may be embedded in generated source.
+    secret_name = os.environ.get("GPU_MODAL_HF_SECRET", "").strip()
+    secret_block = f"modal.Secret.from_name({secret_name!r})" if secret_name else ""
 
     code = textwrap.dedent(f'''\
         """
@@ -176,7 +171,7 @@ def _generate_app_file(app_name: str, gpu_slug: str, model_id: str, hf_token: st
             image=vllm_image,
             timeout=3600,
             min_containers=0,
-{secret_block}
+            secrets=[{secret_block}],
         )
         @modal.concurrent(max_inputs=100)
         class VLLMServer:
@@ -211,7 +206,7 @@ def _generate_app_file(app_name: str, gpu_slug: str, model_id: str, hf_token: st
                     time.sleep(2)
                 raise RuntimeError(f"vLLM failed to start for model {{self.model_id}}")
 
-            @modal.asgi_app()
+            @modal.asgi_app(requires_proxy_auth=True)
             def serve(self):
                 import httpx
                 from fastapi import FastAPI, Request
@@ -230,7 +225,7 @@ def _generate_app_file(app_name: str, gpu_slug: str, model_id: str, hf_token: st
                             f"http://127.0.0.1:8000/{{path}}",
                             headers={{
                                 k: v for k, v in request.headers.items()
-                                if k.lower() not in ("host", "content-length")
+                                if k.lower() not in ("host", "content-length", "modal-key", "modal-secret", "authorization")
                             }},
                             content=await request.body(),
                             params=dict(request.query_params),
@@ -273,8 +268,9 @@ async def deploy_vllm_app(
         return ModalInstanceInfo(**existing)
 
     logger.info("Generating Modal app '%s' (%s, %s)...", app_name, gpu_slug, model)
-    hf_token = _resolve_hf_token()
-    app_file = _generate_app_file(app_name, gpu_slug, model, hf_token=hf_token)
+    if not all(os.environ.get(k, "").strip() for k in ("MODAL_PROXY_KEY", "MODAL_PROXY_SECRET")):
+        raise ValueError("Configure Modal proxy credentials before deployment.")
+    app_file = _generate_app_file(app_name, gpu_slug, model)
 
     logger.info("Deploying to Modal (builds container image on first run ~2-3 min)...")
     env = resolve_modal_env()
@@ -335,28 +331,6 @@ async def deploy_vllm_app(
     _save_state(state)
 
     return info
-
-
-def _resolve_hf_token() -> str | None:
-    """
-    Resolve HF token for gated model pulls.
-    Priority: process env -> repo .env -> shared /dev/.env.
-    """
-    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
-        val = os.environ.get(key, "").strip()
-        if val:
-            return val
-
-    for env_file in (LOCAL_ENV_FILE, SHARED_ENV_FILE):
-        if not env_file.exists():
-            continue
-        for line in env_file.read_text(encoding="utf-8").splitlines():
-            if line.startswith("HF_TOKEN=") or line.startswith("HUGGING_FACE_HUB_TOKEN="):
-                _, raw = line.split("=", 1)
-                token = raw.strip()
-                if token:
-                    return token
-    return None
 
 
 # ── Stop ──────────────────────────────────────────────────────────────────────
