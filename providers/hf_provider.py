@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import httpx
 from huggingface_hub import HfApi
-from tenacity import retry, stop_after_attempt, wait_exponential
 
+import leases
 from config import settings
 from models import GpuProvisionRequest, HardwareTier, InstanceInfo, Provider
 from profile_registry import apply_runtime_selection, hydrate_instance_runtime_metadata, resolve_runtime_selection
@@ -41,8 +41,8 @@ class HuggingFaceProvider(GpuProvider):
     async def list_hardware(self) -> list[HardwareTier]:
         return HF_HARDWARE
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
     async def create_instance(self, request: GpuProvisionRequest) -> InstanceInfo:
+        leases.preflight(Provider.HUGGINGFACE, request.instance_name)
         selection = resolve_runtime_selection(
             provider=request.provider,
             hardware_slug=request.hardware_slug,
@@ -84,6 +84,9 @@ class HuggingFaceProvider(GpuProvider):
             resp.raise_for_status()
 
         instance = self._parse_endpoint(resp.json())
+        if instance.id != request.instance_name or not instance.created_at:
+            raise RuntimeError(f"Check Hugging Face inventory for {request.instance_name}. Missing creation identity.")
+        leases.register(Provider.HUGGINGFACE, instance.id, instance.created_at, request.max_deployment_hours)
         return apply_runtime_selection(instance, selection)
 
     async def get_instance(self, instance_id: str) -> InstanceInfo:
@@ -96,7 +99,6 @@ class HuggingFaceProvider(GpuProvider):
             resp.raise_for_status()
         return hydrate_instance_runtime_metadata(self._parse_endpoint(resp.json()))
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=10))
     async def destroy_instance(self, instance_id: str) -> bool:
         async with httpx.AsyncClient() as client:
             resp = await client.delete(
@@ -125,8 +127,9 @@ class HuggingFaceProvider(GpuProvider):
         status_obj = data.get("status", {})
         if isinstance(status_obj, dict):
             status = status_obj.get("state", "unknown")
-            endpoint_url = status_obj.get("url", "")
+            endpoint_url = status_obj.get("url") or ""
         else:
+            status_obj = {}
             status, endpoint_url = "unknown", ""
 
         return InstanceInfo(
@@ -138,5 +141,5 @@ class HuggingFaceProvider(GpuProvider):
             status=status,
             endpoint_url=endpoint_url,
             region=data.get("provider", {}).get("region", ""),
-            created_at=data.get("createdAt", ""),
+            created_at=status_obj.get("createdAt") or data.get("createdAt") or "",
         )

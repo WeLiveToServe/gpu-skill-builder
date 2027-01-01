@@ -21,6 +21,7 @@ import subprocess
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +59,7 @@ class ModalInstanceInfo:
     gpu: str
     model: str
     status: str = "deployed"
+    deployment_name: str = ""
 
     @property
     def openai_base_url(self) -> str:
@@ -255,6 +257,7 @@ async def deploy_vllm_app(
     gpu: str = "H100",
     model: str = "Qwen/Qwen3-30B-A3B",
     app_name: str | None = None,
+    lease_hours: int | None = None,
 ) -> ModalInstanceInfo:
     """
     Idempotent. Deploys a Modal vLLM app and returns endpoint info.
@@ -271,6 +274,16 @@ async def deploy_vllm_app(
     if existing and existing.get("endpoint_url"):
         logger.info("Modal app '%s' already deployed. Reusing.", app_name)
         return ModalInstanceInfo(**existing)
+
+    alias = app_name
+    if lease_hours is not None:
+        import leases
+        from models import Provider
+
+        leases.preflight(Provider.MODAL, alias)
+        # A deploy by an existing name updates that app, even if our state file
+        # is empty. Use a fresh remote name and keep the requested local alias.
+        app_name = f"gpu-{uuid4().hex}"
 
     logger.info("Generating Modal app '%s' (%s, %s)...", app_name, gpu_slug, model)
     hf_token = _resolve_hf_token()
@@ -299,6 +312,22 @@ async def deploy_vllm_app(
     safe_output = output.encode("ascii", errors="replace").decode("ascii")
     logger.info("modal deploy output:\n%s", safe_output)
 
+    app_id = _extract_app_id(output)
+    if lease_hours is not None:
+        # Resolve this exact deployment. Build logs can contain unrelated app IDs.
+        import modal
+        from modal.client import _Client
+
+        client = await _Client.from_credentials(env["MODAL_TOKEN_ID"], env["MODAL_TOKEN_SECRET"])
+        try:
+            deployed = await modal.App.lookup.aio(app_name, client=client)
+            app_id = deployed.app_id
+            if not app_id or not app_id.startswith("ap-"):
+                raise RuntimeError(f"Check Modal inventory for {app_name}. App ID unavailable.")
+            leases.register(Provider.MODAL, alias, app_id, lease_hours)
+        finally:
+            await client._close()
+
     endpoint_url = _extract_endpoint_url(output)
     if not endpoint_url:
         # Fallback: look it up via SDK
@@ -310,11 +339,12 @@ async def deploy_vllm_app(
             f"Deploy output:\n{output}"
         )
 
-    app_id = _extract_app_id(output) or app_name
+    app_id = app_id or app_name
 
     info = ModalInstanceInfo(
         app_id=app_id,
-        app_name=app_name,
+        app_name=alias,
+        deployment_name=app_name,
         endpoint_url=endpoint_url,
         gpu=gpu_slug,
         model=model,
@@ -323,7 +353,8 @@ async def deploy_vllm_app(
 
     # Persist
     apps = state.get("apps", {})
-    apps[app_name] = {
+    apps[alias] = {
+        "deployment_name": app_name,
         "app_id": info.app_id,
         "app_name": info.app_name,
         "endpoint_url": info.endpoint_url,
@@ -378,10 +409,19 @@ async def stop_app(app_name: str) -> None:
     logger.info("Stopped Modal app '%s'", app_name)
 
     state = _load_state()
-    state.get("apps", {}).pop(app_name, None)
+    if app_name.startswith("ap-"):
+        match = next((name for name, entry in state.get("apps", {}).items()
+                      if entry.get("app_id") == app_name), None)
+        if match is None:
+            return
+        app_name = match
+    previous = state.get("apps", {}).pop(app_name, None) or {}
     _save_state(state)
 
-    app_file = MODAL_APPS_DIR / f"{app_name}.py"
+    deployment_name = previous.get("deployment_name") or app_name
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", deployment_name):
+        return
+    app_file = MODAL_APPS_DIR / f"{deployment_name}.py"
     if app_file.exists():
         app_file.unlink()
         logger.info("Removed generated app file: %s", app_file)

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import httpx
-from tenacity import retry, stop_after_attempt, wait_exponential
 
 from config import settings
 from do_bootstrap import (
@@ -179,8 +178,10 @@ class DigitalOceanProvider(GpuProvider):
             )
         return tiers
 
-    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=5, max=30))
     async def create_instance(self, request: GpuProvisionRequest) -> InstanceInfo:
+        import leases
+
+        leases.preflight(Provider.DIGITALOCEAN, request.instance_name)
         selection = resolve_runtime_selection(
             provider=request.provider,
             hardware_slug=request.hardware_slug,
@@ -189,22 +190,35 @@ class DigitalOceanProvider(GpuProvider):
             deployment_profile_id=request.deployment_profile_id,
             harness_profile_id=request.harness_profile_id,
         )
-        droplet = await create_droplet(
-            size=request.hardware_slug,
-            name=request.instance_name,
-        )
-        endpoint_url = await deploy_vllm_remote(
-            ip=droplet.ip,
-            model_id=request.model_repo_id,
-            ssh_key_path=SSH_KEY_PATH,
-            hf_token=settings.hf_token or None,
-            deployment_profile=selection.deployment_profile,
-            model_profile=selection.model_profile,
-        )
-        instance = _to_instance_info(droplet, request.model_repo_id, endpoint_url=endpoint_url)
-        instance = apply_runtime_selection(instance, selection)
-        _save_runtime_metadata(instance)
-        return instance
+        receipt = None
+
+        def allocated(droplet_id: str) -> None:
+            nonlocal receipt
+            receipt = leases.register(Provider.DIGITALOCEAN, droplet_id, droplet_id, request.max_deployment_hours)
+
+        try:
+            droplet = await create_droplet(
+                on_allocated=allocated,
+                size=request.hardware_slug,
+                name=request.instance_name,
+            )
+            endpoint_url = await deploy_vllm_remote(
+                ip=droplet.ip,
+                model_id=request.model_repo_id,
+                ssh_key_path=SSH_KEY_PATH,
+                hf_token=settings.hf_token or None,
+                deployment_profile=selection.deployment_profile,
+                model_profile=selection.model_profile,
+            )
+            instance = _to_instance_info(droplet, request.model_repo_id, endpoint_url=endpoint_url)
+            instance = apply_runtime_selection(instance, selection)
+            _save_runtime_metadata(instance)
+            return instance
+        except BaseException:
+            if receipt is not None:
+                # The independent sweep can retry if the provider or caller goes away.
+                await leases.release(receipt, {Provider.DIGITALOCEAN: lambda: self})
+            raise
 
     async def get_instance(self, instance_id: str) -> InstanceInfo:
         async with httpx.AsyncClient(headers=_headers(self.token), timeout=15) as client:
@@ -228,7 +242,7 @@ class DigitalOceanProvider(GpuProvider):
     async def destroy_instance(self, instance_id: str) -> bool:
         async with httpx.AsyncClient(headers=_headers(self.token), timeout=15) as client:
             resp = await client.delete(f"{DO_API}/droplets/{instance_id}")
-        if resp.status_code == 204:
+        if resp.status_code in (204, 404):
             _clear_runtime_metadata(instance_id)
             return True
         return False

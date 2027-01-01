@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import leases
 import monitor
 from endpoint_probe import ProbeClassification
 from models import InstanceInfo, Provider
@@ -230,6 +231,7 @@ async def test_monitor_emits_stale_threshold_alert(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_monitor_auto_stop_after_unhealthy_threshold(monkeypatch):
+    leases.register(Provider.MODAL, "inst-1", "ap-demo", 2)
     now = monitor._now_utc()
     state = {
         "gpu_monitor": {

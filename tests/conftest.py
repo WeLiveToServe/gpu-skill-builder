@@ -5,6 +5,13 @@ import asyncio
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _isolated_leases(tmp_path, monkeypatch):
+    import leases
+
+    monkeypatch.setattr(leases, "DATABASE", tmp_path / "leases.sqlite3")
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _session_event_loop():
     """
