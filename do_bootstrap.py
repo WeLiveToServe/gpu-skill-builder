@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -82,12 +81,11 @@ def resolve_token() -> str:
     Returns a valid DO API token. Priority:
       1. doctl auth token (most reliable — survives .env corruption)
       2. DIGITALOCEAN_ACCESS_TOKEN in .env
-    Writes back to .env if the stored value is stale.
+    Hardware discovery and dry runs must leave credential files untouched.
     Raises RuntimeError with a clear message if neither source works.
     """
     token = _token_from_doctl()
     if token:
-        _sync_token_to_env(token)
         return token
 
     token = _token_from_env()
@@ -124,20 +122,6 @@ def _token_from_env() -> str | None:
             if value.startswith("dop_v1_"):
                 return value
     return None
-
-
-def _sync_token_to_env(token: str) -> None:
-    """Keep .env in sync with whatever doctl has."""
-    if not ENV_FILE.exists():
-        return
-    text = ENV_FILE.read_text(encoding="utf-8")
-    new_line = f"DIGITALOCEAN_ACCESS_TOKEN={token}"
-    # Replace existing line or append
-    if re.search(r"^DIGITALOCEAN_ACCESS_TOKEN=", text, re.MULTILINE):
-        text = re.sub(r"^DIGITALOCEAN_ACCESS_TOKEN=.*$", new_line, text, flags=re.MULTILINE)
-    else:
-        text = text.rstrip("\n") + f"\n{new_line}\n"
-    ENV_FILE.write_text(text, encoding="utf-8")
 
 
 # ── SSH key management ────────────────────────────────────────────────────────
