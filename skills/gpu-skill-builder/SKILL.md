@@ -44,7 +44,7 @@ The runtime source of truth is the root `README.md`, committed manifests under `
 Use the narrowest relevant tests first. For changes to this skill package, run:
 
 ```bash
-python C:/Users/keith/.codex/skills/.system/skill-creator/scripts/quick_validate.py skills/gpu-skill-builder
+python "$HOME/.codex/skills/.system/skill-creator/scripts/quick_validate.py" skills/gpu-skill-builder
 ```
 
 For repo contract changes related to this skill, usually run:
