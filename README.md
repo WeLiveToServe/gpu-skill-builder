@@ -130,6 +130,12 @@ Current Telegram event names:
 PYTHONIOENCODING=utf-8 python main.py
 ```
 
+Use `python main.py --dry-run --hours 1` to preview the estimate. Hardware
+discovery may query provider pricing, but the preview never creates or destroys
+instances. The CLI defaults to two hours. A launch requires an explicit `y`.
+Run an independent monitor for long-lived resources, since in-process timers stop
+when the CLI exits.
+
 This walks through a deterministic three-step selection flow:
 
 1. provider

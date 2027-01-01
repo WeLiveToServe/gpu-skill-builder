@@ -289,6 +289,7 @@ async def run_skill(
     deployment_profile_id: str | None = None,
     model_profile_id: str | None = None,
     harness_profile_id: str | None = None,
+    dry_run: bool = False,
 ) -> GpuProvisionResult:
     """
     Provision a GPU instance and load a model.
@@ -305,7 +306,9 @@ async def run_skill(
     )
     from monitor import monitor_instance_once
 
-    max_hours = max_deployment_hours or settings.max_deployment_hours
+    max_hours = settings.max_deployment_hours if max_deployment_hours is None else max_deployment_hours
+    if provider != Provider.OPENROUTER and not 1 <= max_hours <= 72:
+        return GpuProvisionResult(success=False, message="Lifetime must be between 1 and 72 hours.")
     agent_mode = all(x is not None for x in (provider, hardware_slug, model_repo_id))
 
     if agent_mode:
@@ -321,6 +324,8 @@ async def run_skill(
                     ),
                 )
             if provider_key == Provider.OPENROUTER:
+                if dry_run:
+                    return GpuProvisionResult(success=True, message="Dry run: OpenRouter uses no GPU allocation.")
                 return _fallback_result(instance_name, "OpenRouter selected explicitly by caller.")
             hardware = await _resolve_hardware(provider_key, hardware_slug)
             selection = None
@@ -348,10 +353,11 @@ async def run_skill(
         print(f"  Hardware  : {hardware.display_name}")
         print(f"  Model     : {model.display_name}  ({model.repo_id})")
         print(f"  Region    : {region}")
-        print(f"  TTL       : {max_hours}h  (auto-destroy enforced)")
+        print(f"  Lifetime  : {max_hours}h requested")
+        print(f"  Estimate  : ${hardware.price_per_hour * max_hours:.2f}")
         print("─────────────────────────────────────────────")
 
-        if input("\nProceed? [y/N]: ").strip().lower() != "y":
+        if not dry_run and input("\nProceed? [y/N]: ").strip().lower() != "y":
             return GpuProvisionResult(success=False, message="Cancelled by user.")
 
     if not agent_mode:
@@ -384,6 +390,13 @@ async def run_skill(
                 f"${settings.max_spend_per_instance_usd:.2f}. "
                 f"Reduce max_deployment_hours or choose cheaper hardware."
             ),
+        )
+
+    if dry_run:
+        return GpuProvisionResult(
+            success=True,
+            message=(f"Dry run: {provider_key.value}/{hardware.slug} with {model.repo_id} "
+                     f"for {max_hours}h, estimated ${estimated_cost:.2f}. No resources created."),
         )
 
     # ── Guardrail 2 & 3: idempotency + concurrency cap ────────────────────────
